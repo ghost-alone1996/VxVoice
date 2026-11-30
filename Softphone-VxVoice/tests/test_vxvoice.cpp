@@ -5,6 +5,11 @@
 #include "ContactsManager.h"
 #include "UpdateManager.h"
 
+#ifdef HAVE_QT_MULTIMEDIA
+#include <QMediaDevices>
+#include <QAudioDevice>
+#endif
+
 class VxVoiceTestSuite : public QObject {
     Q_OBJECT
 
@@ -132,6 +137,41 @@ private slots:
 
         sm.setAutoRecord(original);
         QCOMPARE(sm.autoRecord(), original);
+    }
+
+    void testAudioDeviceSettingsPersistence() {
+        auto &sm = SettingsManager::instance();
+        const QString origIn = sm.inputDevice();
+        const QString origOut = sm.outputDevice();
+        const int origInVol = sm.inputVolume();
+        const int origOutVol = sm.outputVolume();
+
+        sm.setInputDevice("Microfone USB Teste");
+        sm.setOutputDevice("Headset USB Teste");
+        sm.setInputVolume(75);
+        sm.setOutputVolume(90);
+
+        QCOMPARE(sm.inputDevice(), QString("Microfone USB Teste"));
+        QCOMPARE(sm.outputDevice(), QString("Headset USB Teste"));
+        QCOMPARE(sm.inputVolume(), 75);
+        QCOMPARE(sm.outputVolume(), 90);
+
+#ifdef HAVE_QT_MULTIMEDIA
+        // Garante que a enumeração nativa de dispositivos de áudio do SO funciona sem falhas
+        const auto inputs = QMediaDevices::audioInputs();
+        const auto outputs = QMediaDevices::audioOutputs();
+        for (const auto &dev : inputs) {
+            QVERIFY(!dev.description().trimmed().isEmpty());
+        }
+        for (const auto &dev : outputs) {
+            QVERIFY(!dev.description().trimmed().isEmpty());
+        }
+#endif
+
+        sm.setInputDevice(origIn);
+        sm.setOutputDevice(origOut);
+        sm.setInputVolume(origInVol);
+        sm.setOutputVolume(origOutVol);
     }
 };
 

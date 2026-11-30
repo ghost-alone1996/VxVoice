@@ -4,6 +4,15 @@ Todas as alterações notáveis deste projeto estão documentadas neste arquivo 
 
 ---
 
+## [v3.0.5] — 2026-11-30
+
+### Fixed (Correções de Bugs)
+- **Nova Chamada Durante Ligação Ativa (`SipManager`, `MainWindow`, `CallWidget`)**: Corrigido o fechamento inesperado do aplicativo ao iniciar uma nova chamada pela tela principal enquanto outra ligação já estava em andamento. Adicionado encerramento seguro sem asserção `PJ_ASSERT` em sessões UAC/ativas, rastreamento protegido do ciclo de vida de `VxCall` (`m_liveCalls`), isolamento de eventos de desconexão da chamada anterior e confirmação ao substituir chamada ativa.
+- **Listagem de Dispositivos de Áudio e Voz (`SettingsDialog`, `SipManager`)**: Corrigida a aba **Configurações > Áudio e Voz**, que não exibia os dispositivos conectados ao computador no Windows. Agora todos os microfones, fones, headsets USB/Bluetooth e saídas de áudio conectados diretamente ao computador são listados via `QMediaDevices` (WASAPI/PipeWire) e `PJSIP AudDevManager`, com detecção automática de hot-plug, aplicação efetiva no motor PJSIP e testes nativos de microfone e alto-falante.
+- **Ajuste Automático da Janela Principal Durante Chamadas (`MainWindow`, `CallWidget`)**: A janela principal agora ajusta automaticamente sua altura ao exibir e ocultar o painel de controles de chamada abaixo do campo de discagem/busca de contato, evitando a sobreposição dos botões numéricos do discador.
+
+---
+
 ## [v3.0.4] — 2026-11-15
 
 ### Fixed (Correções de Bugs)

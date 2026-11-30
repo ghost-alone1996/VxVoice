@@ -52,6 +52,8 @@ private:
     void updateVisorAccount();
     void updateHeaderIcons();
     void updateRecordingsTabVisibility();
+    void adjustWindowForInCallPanel(bool inCall);
+    void initiateCallFromUi(const QString &destination);
 
     // UI Widgets Header
     QFrame *m_headerFrame{nullptr};
@@ -78,6 +80,9 @@ private:
 
     bool m_reallyQuit{false};
     bool m_startupTrayNotified{false};
+    bool m_windowExpandedForCall{false};
+    int m_idleWindowHeight{560};
+    int m_idleMinHeight{540};
     QString m_recordedHistoryCallId;
 };
 

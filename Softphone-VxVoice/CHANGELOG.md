@@ -4,6 +4,14 @@ Registro completo de evolução, correções e melhorias do **VxVoice Enterprise
 
 ---
 
+## [v3.0.5] — 2026-11-30
+### Fixed (Correções de Bugs)
+- **Nova Chamada Durante Ligação Ativa (`SipManager`, `MainWindow`, `CallWidget`)**: Corrigido o encerramento inesperado do aplicativo ao iniciar uma nova chamada pela tela principal com outra já em andamento, com encerramento seguro no PJSIP (evitando asserção fatal em chamadas UAC/confirmadas), proteção contra duplo `delete` de `VxCall`, isolamento de callbacks e diálogo de confirmação para substituição da chamada.
+- **Listagem de Dispositivos de Áudio e Voz (`SettingsDialog`, `SipManager`)**: Enumeração real de todos os dispositivos de entrada e saída de áudio/voz conectados diretamente ao computador via `QMediaDevices` e `PJSIP AudDevManager`, detecção automática por hot-plug, seleção aplicada ao PJSIP e testes nativos de microfone/alto-falante.
+- **Redimensionamento Automático da Janela em Chamadas (`MainWindow`, `CallWidget`)**: Expansão e restauração automática da altura da janela principal quando o painel de controles em chamada aparece abaixo do campo de número/busca de contato, eliminando a sobreposição dos botões numéricos.
+
+---
+
 ## [v3.0.4] — 2026-11-15
 ### Fixed (Correções de Bugs)
 - **Busca de Atualização Linux (`UpdateManager`)**: Corrigido o fluxo de verificação no GitHub para ignorar releases exclusivas do Windows (`.msi`) sem pacote Linux e consultar `tags`/`CMakeLists.txt` + URL direta do pacote Linux (`.deb` ou `.sh`).

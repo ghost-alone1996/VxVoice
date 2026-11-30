@@ -2,11 +2,18 @@ param(
     [string]$QtPrefix = "C:\Qt\6.7.3\mingw_64",
     [string]$MingwBin = "C:\Qt\Tools\mingw1310_64\bin",
     [string]$PjsipRoot = "C:\Qt\pjsip-mingw64",
-    [string]$WixDir = "C:\Users\leonardo\Documents\ProjetoDEV\Softphone-Windows\build_tools\wix"
+    [string]$WixDir = "C:\Program Files (x86)\WiX Toolset v3.14\bin"
 )
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
+
+if (-not (Test-Path (Join-Path $WixDir "candle.exe"))) {
+    $AltWix = "C:\Users\leonardo\Documents\ProjetoDEV\Softphone-Windows\build_tools\wix"
+    if (Test-Path (Join-Path $AltWix "candle.exe")) {
+        $WixDir = $AltWix
+    }
+}
 
 $ProjectDir = $PSScriptRoot
 $BuildDir = Join-Path $ProjectDir "build"
@@ -88,8 +95,8 @@ Write-Host "==> Compilando tabelas MSI com WiX Candle..." -ForegroundColor Cyan
     -out "$BuildDir\" `
     $MainWxs $HarvestWxs
 
-$MsiX64 = Join-Path $OutputDir "vxvoice-3.0.4-x64.msi"
-$MsiWin = Join-Path $OutputDir "vxvoice-3.0.4-Windows.msi"
+$MsiX64 = Join-Path $OutputDir "vxvoice-3.0.5-x64.msi"
+$MsiWin = Join-Path $OutputDir "vxvoice-3.0.5-Windows.msi"
 
 Write-Host "==> Gerando pacote .msi final com WiX Light..." -ForegroundColor Cyan
 & $LightExe -sval -ext WixUIExtension -cultures:pt-BR `

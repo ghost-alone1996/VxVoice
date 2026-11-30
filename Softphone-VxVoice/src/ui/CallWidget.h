@@ -24,6 +24,7 @@ public:
     QString currentNumber() const;
     void updateAccountDisplay();
     void updateThemeVisuals();
+    int inCallControlsExtraHeight() const;
 
 public slots:
     void onIncomingCall(const QString &callId, const QString &number, const QString &name);
@@ -42,6 +43,7 @@ signals:
     void recordToggleRequested(const QString &callId);
     void conferenceRequested();
     void dtmfRequested(const QString &digit);
+    void inCallUiStateChanged(bool inCall);
 
 protected:
     void showEvent(QShowEvent *event) override;

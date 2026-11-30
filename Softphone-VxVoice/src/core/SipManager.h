@@ -7,6 +7,7 @@
 #include <QColor>
 #include <QTimer>
 #include <QMap>
+#include <QSet>
 #include <QMutex>
 #include <memory>
 #include "SettingsManager.h"
@@ -103,6 +104,8 @@ public:
     BlfState blfStatus(const QString &extension) const;
 
     // Advanced Audio & Media Config
+    QStringList availableInputDevices(bool refresh = false);
+    QStringList availableOutputDevices(bool refresh = false);
     void setAudioProcessing(bool aec, bool agc, bool vad);
     void setAudioDevices(const QString &inputDev, const QString &outputDev);
     void setAudioVolume(int inputVol, int outputVol);
@@ -114,6 +117,7 @@ public:
     // Active Call helpers
     bool hasActiveCall() const;
     CallData activeCall() const;
+    CallData callData(const QString &callId) const;
 
     // SIP Logging & Event Tracing
     void logSipMessage(const QString &msg, int level = 3);
@@ -145,6 +149,9 @@ private:
     explicit SipManager(QObject *parent = nullptr);
     ~SipManager();
 
+    void safeHangupCall(VxCall *call);
+    void scheduleCallDestroy(VxCall *call);
+
     UserPresence m_presence{UserPresence::Available};
     RegistrationState m_regState{RegistrationState::Unregistered};
     QMap<QString, CallData> m_calls;
@@ -156,6 +163,7 @@ private:
     pj::Endpoint *m_endpoint{nullptr};
     VxAccount *m_account{nullptr};
     VxCall *m_currentCall{nullptr};
+    QSet<VxCall*> m_liveCalls;
     SipAccountConfig m_currentAccount;
 
     mutable QMutex m_logMutex;

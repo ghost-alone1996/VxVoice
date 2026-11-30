@@ -16,7 +16,7 @@
 #include <QDebug>
 
 #ifndef VXVOICE_VERSION
-#define VXVOICE_VERSION "3.0.4"
+#define VXVOICE_VERSION "3.0.5"
 #endif
 
 namespace {
@@ -28,7 +28,7 @@ constexpr const char* GITHUB_RAW_CMAKE     = "https://raw.githubusercontent.com/
 
 QNetworkRequest makeGithubRequest(const QString &url, bool isApi = true) {
     QNetworkRequest req{QUrl(url)};
-    req.setHeader(QNetworkRequest::UserAgentHeader, "VxVoice-Softphone-Updater/3.0.4");
+    req.setHeader(QNetworkRequest::UserAgentHeader, "VxVoice-Softphone-Updater/3.0.5");
     if (isApi) {
         req.setRawHeader("Accept", "application/vnd.github+json");
     }
@@ -243,15 +243,17 @@ void UpdateManager::fetchGithubTagsAndMain() {
                 remoteVer = (compareVersions(cmakeVer, bestTagVer) >= 0) ? cmakeVer : bestTagVer;
             }
 
-#ifndef Q_OS_WIN
             if (m_downloadAssetUrl.isEmpty() && !remoteVer.isEmpty()) {
+#ifdef Q_OS_WIN
+                m_downloadAssetName = QString("vxvoice-%1-Windows.msi").arg(remoteVer);
+#else
                 m_downloadAssetName = isDebInstallation()
                     ? QString("vxvoice-%1-Linux.deb").arg(remoteVer)
                     : QString("vxvoice-%1-Linux-Installer.sh").arg(remoteVer);
+#endif
                 m_downloadAssetUrl = QString("https://raw.githubusercontent.com/ghost-alone1996/VxVoice/main/%1")
                     .arg(m_downloadAssetName);
             }
-#endif
 
             fetchGithubMainCommit(remoteVer, QString());
         });

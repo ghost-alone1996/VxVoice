@@ -2,7 +2,7 @@
 
 Softphone VoIP corporativo desenvolvido em **C++17** com **Qt 6 (Qt Widgets)** e backend **PJSIP (PJSUA2)**, focado em leveza, estabilidade, portabilidade e produtividade para ambientes **Linux** e **Windows**.
 
-**Versão atual:** Linux `v3.0.4` · Windows `v3.0.1` · **Autor:** Leonardo Machado da Silva · **Licença:** [GNU GPL v3](Softphone-VxVoice/LICENSE)
+**Versão atual:** Linux `v3.0.4` · Windows `v3.0.5` · **Autor:** Leonardo Machado da Silva · **Licença:** [GNU GPL v3](Softphone-VxVoice/LICENSE)
 
 ---
 
@@ -76,7 +76,7 @@ Para remover completamente o **VxVOICE** (processos, pacote `.deb`, binários, b
 
 ### Windows (`.msi`)
 1. Baixe o instalador da versão mais recente na seção **Releases** (ou na raiz do repositório):
-   - `vxvoice-3.0.1-Windows.msi` / `vxvoice-3.0.1-x64.msi`
+   - `vxvoice-3.0.5-Windows.msi` / `vxvoice-3.0.5-x64.msi`
 2. Execute o instalador `.msi` e siga o assistente de instalação.
 
 ---

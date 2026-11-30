@@ -66,6 +66,9 @@ void ChangelogDialog::setupUi() {
     QString html = QString(
         "<h3 style='margin-top: 0;'>Novidades e Correções — Versão %1:</h3>"
         "<ul style='margin-left: -15px;'>"
+        "<li><b>📞 Correção ao Iniciar Nova Chamada com Outra em Andamento (v3.0.5):</b> Corrigido o encerramento inesperado do aplicativo ao iniciar uma nova ligação pela tela principal enquanto outra chamada já está ativa, adicionando confirmação segura e gerenciamento protegido de sessões PJSIP.</li><br>"
+        "<li><b>🎙 Listagem Real de Dispositivos de Áudio e Voz (v3.0.5):</b> A aba <i>Configurações &gt; Áudio e Voz</i> agora lista automaticamente todos os microfones, fones, headsets USB e alto-falantes conectados diretamente ao computador (com atualização automática por hot-plug e aplicação direta no motor PJSIP).</li><br>"
+        "<li><b>📐 Ajuste Automático da Janela Durante Chamadas (v3.0.5):</b> A janela principal expande e restaura automaticamente sua altura ao exibir os controles de chamada ativa abaixo do campo de discagem, evitando sobreposição dos botões numéricos.</li><br>"
         "<li><b>🔄 Correção na Busca de Atualizações Linux (v3.0.4):</b> Corrigido o <i>UpdateManager</i> para ignorar releases exclusivas do Windows (<code>.msi</code>) quando não houver pacote Linux (<code>.deb</code>/<code>.sh</code>), consultando diretamente as tags e o <code>CMakeLists.txt</code> para detectar e baixar a versão Linux mais recente.</li><br>"
         "<li><b>🎨 Temas Cinnamon Light &amp; Dark (v3.0.3):</b> Adicionados dois novos temas inspirados na interface Cinnamon (Mint-Y Light e Mint-Y Dark).</li><br>"
         "<li><b>📐 Proporção da Janela &amp; Cabeçalho (v3.0.3):</b> Janela principal ampliada horizontalmente (<code>360×560 px</code>) com ajuste proporcional dos botões do cabeçalho e reorganização da aba Contatos (filtro e <i>+ Adicionar</i> abaixo da busca).</li><br>"

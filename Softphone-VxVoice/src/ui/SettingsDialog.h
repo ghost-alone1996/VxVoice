@@ -14,7 +14,16 @@
 #include <QPlainTextEdit>
 #include <QProcess>
 #include <QTimer>
+#include <QBuffer>
+#include <QByteArray>
 #include "SettingsManager.h"
+
+#ifdef HAVE_QT_MULTIMEDIA
+class QMediaDevices;
+class QAudioSource;
+class QMediaPlayer;
+class QAudioOutput;
+#endif
 
 class SettingsDialog : public QDialog {
     Q_OBJECT
@@ -107,6 +116,17 @@ private:
     QProcess *m_voicePlayProcess{nullptr};
     QTimer *m_voiceCountdownTimer{nullptr};
     int m_voiceCountdownSec{0};
+#ifdef HAVE_QT_MULTIMEDIA
+    QMediaDevices *m_mediaDevices{nullptr};
+    QAudioSource *m_audioTestSource{nullptr};
+    QMediaPlayer *m_audioTestPlayer{nullptr};
+    QAudioOutput *m_audioTestOutput{nullptr};
+    QBuffer *m_audioTestBuffer{nullptr};
+    QByteArray m_audioTestPcmData;
+    int m_audioTestSampleRate{48000};
+    int m_audioTestChannels{1};
+    bool m_audioTestIsFloat{false};
+#endif
 
     // Aba Codecs
     QListWidget *m_codecsListWidget{nullptr};

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(VxVoice
-    VERSION 3.0.4
+    VERSION 3.0.5
     LANGUAGES CXX
     DESCRIPTION "VxVOICE - Enterprise SIP Softphone Client (PJSIP Backend)"
 )
@@ -176,6 +176,10 @@ if(Qt6Test_FOUND)
         Qt6::Network
         Qt6::Test
     )
+    if(TARGET Qt6::Multimedia)
+        target_link_libraries(VxVoiceTests PRIVATE Qt6::Multimedia)
+        target_compile_definitions(VxVoiceTests PRIVATE HAVE_QT_MULTIMEDIA)
+    endif()
     add_test(NAME VxVoiceUnitTests COMMAND VxVoiceTests)
 endif()
 

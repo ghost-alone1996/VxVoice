@@ -34,6 +34,12 @@ public:
         stopCallRecording();
     }
 
+    void setAppCallId(const QString &id) { m_appCallId = id; }
+    QString appCallId() const { return m_appCallId; }
+
+    bool isDestroyScheduled() const { return m_destroyScheduled; }
+    void markDestroyScheduled() { m_destroyScheduled = true; }
+
     bool isRecording() const { return m_isRecording; }
     QString recordingFilePath() const { return m_recordingPath; }
 
@@ -47,7 +53,9 @@ public:
             // 1. Grava áudio do interlocutor remoto (voz da outra ponta)
             pj::CallInfo ci = getInfo();
             for (unsigned i = 0; i < ci.media.size(); i++) {
-                if (ci.media[i].type == PJMEDIA_TYPE_AUDIO && getMedia(i)) {
+                if (ci.media[i].type == PJMEDIA_TYPE_AUDIO &&
+                    (ci.media[i].status == PJSUA_CALL_MEDIA_ACTIVE || ci.media[i].status == PJSUA_CALL_MEDIA_LOCAL_HOLD) &&
+                    getMedia(i)) {
                     pj::AudioMedia *remote_med = static_cast<pj::AudioMedia*>(getMedia(i));
                     remote_med->startTransmit(*m_recorder);
                 }
@@ -75,28 +83,32 @@ public:
         try {
             pj::CallInfo ci = getInfo();
             for (unsigned i = 0; i < ci.media.size(); i++) {
-                if (ci.media[i].type == PJMEDIA_TYPE_AUDIO && getMedia(i)) {
+                if (ci.media[i].type == PJMEDIA_TYPE_AUDIO &&
+                    (ci.media[i].status == PJSUA_CALL_MEDIA_ACTIVE || ci.media[i].status == PJSUA_CALL_MEDIA_LOCAL_HOLD) &&
+                    getMedia(i)) {
                     pj::AudioMedia *remote_med = static_cast<pj::AudioMedia*>(getMedia(i));
                     try { remote_med->stopTransmit(*m_recorder); } catch (...) {}
                 }
             }
-            try {
-                pj::Endpoint::instance().audDevManager().getCaptureDevMedia().stopTransmit(*m_recorder);
-            } catch (...) {}
+        } catch (...) {}
 
+        try {
+            if (s_pjInitialized) {
+                pj::Endpoint::instance().audDevManager().getCaptureDevMedia().stopTransmit(*m_recorder);
+            }
+        } catch (...) {}
+
+        try {
             delete m_recorder;
-            m_recorder = nullptr;
-            m_isRecording = false;
-            qInfo() << "[PJSIP Recording] Gravação finalizada e salva em:" << m_recordingPath;
-        } catch (...) {
-            delete m_recorder;
-            m_recorder = nullptr;
-            m_isRecording = false;
-        }
+        } catch (...) {}
+        m_recorder = nullptr;
+        m_isRecording = false;
+        qInfo() << "[PJSIP Recording] Gravação finalizada e salva em:" << m_recordingPath;
     }
 
     void onCallState(pj::OnCallStateParam &prm) override {
         Q_UNUSED(prm);
+        if (m_destroyScheduled || !m_mgr) return;
         try {
             pj::CallInfo ci = getInfo();
             QString callId = QString::fromStdString(ci.callIdString);
@@ -105,6 +117,7 @@ public:
             QString lastReason = QString::fromStdString(ci.lastReason);
 
             QMetaObject::invokeMethod(m_mgr, [this, callId, invState, stateText, lastReason]() {
+                if (!m_mgr) return;
                 m_mgr->handleCallState(this, callId, invState, stateText, lastReason);
             }, Qt::QueuedConnection);
         } catch (...) {}
@@ -112,10 +125,13 @@ public:
 
     void onCallMediaState(pj::OnCallMediaStateParam &prm) override {
         Q_UNUSED(prm);
+        if (m_destroyScheduled) return;
         try {
             pj::CallInfo ci = getInfo();
             for (unsigned i = 0; i < ci.media.size(); i++) {
-                if (ci.media[i].type == PJMEDIA_TYPE_AUDIO && getMedia(i)) {
+                if (ci.media[i].type == PJMEDIA_TYPE_AUDIO &&
+                    ci.media[i].status == PJSUA_CALL_MEDIA_ACTIVE &&
+                    getMedia(i)) {
                     pj::AudioMedia *aud_med = static_cast<pj::AudioMedia*>(getMedia(i));
                     // Conecta Microfone -> Chamada e Chamada -> Alto-falantes
                     pj::Endpoint::instance().audDevManager().getCaptureDevMedia().startTransmit(*aud_med);
@@ -137,7 +153,9 @@ private:
     SipManager *m_mgr{nullptr};
     pj::AudioMediaRecorder *m_recorder{nullptr};
     bool m_isRecording{false};
+    bool m_destroyScheduled{false};
     QString m_recordingPath;
+    QString m_appCallId;
 };
 
 // =============================================================================
@@ -249,7 +267,13 @@ bool SipManager::initialize() {
             epCfg.logConfig.writer = m_logWriter.get();
             epCfg.logConfig.level = 4;
             epCfg.logConfig.consoleLevel = 1;
-            epCfg.uaConfig.userAgent = QString("VxVoice/%1 (Linux; Qt6)").arg(SettingsManager::APP_VERSION).toStdString();
+#ifdef Q_OS_WIN
+            const QString osTag = "Windows";
+#else
+            const QString osTag = "Linux";
+#endif
+            epCfg.uaConfig.userAgent = QString("VxVoice/%1 (%2; Qt6)").arg(SettingsManager::APP_VERSION, osTag).toStdString();
+            epCfg.uaConfig.maxCalls = 8;
 
             // Configuração avançada de áudio para eliminar picotes e atrasos
             epCfg.medConfig.clockRate = 16000;      // 16 kHz Wideband clock
@@ -257,7 +281,8 @@ bool SipManager::initialize() {
             epCfg.medConfig.audioFramePtime = 20;    // 20ms padrão RTP
             epCfg.medConfig.quality = 10;            // Resampler de alta fidelidade
             epCfg.medConfig.ecOptions = PJMEDIA_ECHO_DEFAULT;
-            epCfg.medConfig.ecTailLen = 200;         // 200ms cauda de eco
+            epCfg.medConfig.ecTailLen = SettingsManager::instance().echoCancellation() ? 200 : 0;
+            epCfg.medConfig.noVad = !SettingsManager::instance().voiceActivityDetection();
             epCfg.medConfig.sndAutoCloseTime = 0;    // Mantém o canal de som sempre aberto
 
             m_endpoint->libInit(epCfg);
@@ -273,6 +298,11 @@ bool SipManager::initialize() {
 
             m_endpoint->libStart();
             applyCodecs();
+
+            auto &sm = SettingsManager::instance();
+            setAudioProcessing(sm.echoCancellation(), sm.autoGainControl(), sm.voiceActivityDetection());
+            setAudioDevices(sm.inputDevice(), sm.outputDevice());
+            setAudioVolume(sm.inputVolume(), sm.outputVolume());
             qInfo() << "[SipManager] PJSUA2 inicializado com sucesso.";
         }
     } catch (pj::Error &err) {
@@ -292,6 +322,8 @@ bool SipManager::initialize() {
 
 void SipManager::shutdown() {
     if (!m_endpoint) {
+        m_liveCalls.clear();
+        m_currentCall = nullptr;
         m_calls.clear();
         m_activeCallId.clear();
         return;
@@ -300,15 +332,32 @@ void SipManager::shutdown() {
     if (m_callDurationTimer && m_callDurationTimer->isActive()) {
         m_callDurationTimer->stop();
     }
-    if (m_currentCall) {
+
+    const QList<VxCall*> remainingCalls = m_liveCalls.values();
+    m_liveCalls.clear();
+    m_currentCall = nullptr;
+
+    for (VxCall *call : remainingCalls) {
+        if (!call) continue;
+        call->markDestroyScheduled();
         try {
-            pj::CallOpParam prm;
-            prm.statusCode = PJSIP_SC_DECLINE;
-            m_currentCall->hangup(prm);
+            call->stopCallRecording();
         } catch (...) {}
-        delete m_currentCall;
-        m_currentCall = nullptr;
+        try {
+            pj::CallInfo ci = call->getInfo();
+            if (ci.state != PJSIP_INV_STATE_DISCONNECTED && ci.state != PJSIP_INV_STATE_NULL) {
+                pj::CallOpParam prm(true);
+                if (ci.role == PJSIP_ROLE_UAS && ci.state < PJSIP_INV_STATE_CONFIRMED) {
+                    prm.statusCode = PJSIP_SC_DECLINE;
+                }
+                call->hangup(prm);
+            }
+        } catch (...) {}
+        try {
+            delete call;
+        } catch (...) {}
     }
+
     if (m_account) {
         try {
             delete m_account;
@@ -326,6 +375,62 @@ void SipManager::shutdown() {
     m_calls.clear();
     m_activeCallId.clear();
     qInfo() << "[SipManager] Subsistema PJSIP finalizado com sucesso.";
+}
+
+void SipManager::safeHangupCall(VxCall *call) {
+    if (!call || !m_liveCalls.contains(call)) return;
+    ensurePjThread();
+
+    try {
+        call->stopCallRecording();
+    } catch (...) {}
+
+    bool hungUp = false;
+    try {
+        pj::CallInfo ci = call->getInfo();
+        if (ci.state != PJSIP_INV_STATE_DISCONNECTED && ci.state != PJSIP_INV_STATE_NULL) {
+            pj::CallOpParam prm(true);
+            if (ci.role == PJSIP_ROLE_UAS && ci.state < PJSIP_INV_STATE_CONFIRMED) {
+                prm.statusCode = PJSIP_SC_DECLINE;
+            }
+            // Para chamadas originadas (UAC) ou já atendidas (CONFIRMED), statusCode = 0
+            // instrui o PJSIP a enviar CANCEL ou BYE sem disparar asserção fatal (PJ_ASSERT).
+            call->hangup(prm);
+            hungUp = true;
+        }
+    } catch (pj::Error &err) {
+        qWarning() << "[SipManager] Aviso ao encerrar chamada PJSIP:" << QString::fromStdString(err.info());
+    } catch (...) {}
+
+    if (!hungUp) {
+        scheduleCallDestroy(call);
+    } else {
+        QTimer::singleShot(5000, this, [this, call]() {
+            if (m_liveCalls.contains(call) && call != m_currentCall) {
+                scheduleCallDestroy(call);
+            }
+        });
+    }
+}
+
+void SipManager::scheduleCallDestroy(VxCall *call) {
+    if (!call || !m_liveCalls.contains(call)) return;
+    if (call == m_currentCall) {
+        m_currentCall = nullptr;
+    }
+    if (call->isDestroyScheduled()) return;
+    call->markDestroyScheduled();
+
+    QTimer::singleShot(150, this, [this, call]() {
+        if (!m_liveCalls.contains(call)) return;
+        m_liveCalls.remove(call);
+        if (s_pjInitialized) {
+            ensurePjThread();
+        }
+        try {
+            delete call;
+        } catch (...) {}
+    });
 }
 
 bool SipManager::isSelfExtension(const QString &destination) {
@@ -392,15 +497,53 @@ void SipManager::makeCall(const QString &destination) {
 
     try {
         if (m_currentCall) {
-            try {
-                pj::CallOpParam prm;
-                prm.statusCode = PJSIP_SC_DECLINE;
-                m_currentCall->hangup(prm);
-            } catch (...) {}
+            VxCall *oldCall = m_currentCall;
+            QString oldCallId = m_activeCallId;
             m_currentCall = nullptr;
+
+            if (m_callDurationTimer && m_callDurationTimer->isActive()) {
+                m_callDurationTimer->stop();
+            }
+
+            if (m_liveCalls.contains(oldCall) && oldCall->isRecording()) {
+                if (!oldCallId.isEmpty() && m_calls.contains(oldCallId) && m_calls[oldCallId].recordingPath.isEmpty()) {
+                    m_calls[oldCallId].recordingPath = oldCall->recordingFilePath();
+                }
+                oldCall->stopCallRecording();
+                if (!oldCallId.isEmpty() && m_calls.contains(oldCallId)) {
+                    m_calls[oldCallId].isRecording = false;
+                }
+            }
+
+            safeHangupCall(oldCall);
+
+            if (!oldCallId.isEmpty() && m_calls.contains(oldCallId) &&
+                m_calls[oldCallId].state != CallState::Disconnected) {
+                m_calls[oldCallId].state = CallState::Disconnected;
+                emit callStateChanged(oldCallId, CallState::Disconnected, "Chamada anterior encerrada");
+            }
+            m_activeCallId.clear();
         }
 
-        m_currentCall = new VxCall(*m_account, this);
+        static quint64 s_callSeq = 0;
+        QString callId = QString("call_%1_%2").arg(QDateTime::currentMSecsSinceEpoch()).arg(++s_callSeq);
+
+        CallData callData;
+        callData.callId = callId;
+        callData.remoteNumber = dest;
+
+        // Resolução inteligente da BINA (mostra nome do contato se salvo)
+        QString resolvedName = ContactsManager::instance().findContactNameByNumber(dest);
+        callData.remoteName = !resolvedName.isEmpty() ? resolvedName : dest;
+        callData.state = CallState::Calling;
+        callData.durationSeconds = 0;
+
+        auto *newCall = new VxCall(*m_account, this);
+        newCall->setAppCallId(callId);
+        m_liveCalls.insert(newCall);
+        m_currentCall = newCall;
+        m_calls.insert(callId, callData);
+        m_activeCallId = callId;
 
         QString destUri;
         if (dest.startsWith("sip:")) {
@@ -413,21 +556,7 @@ void SipManager::makeCall(const QString &destination) {
         }
 
         pj::CallOpParam prm(true);
-        m_currentCall->makeCall(destUri.toStdString(), prm);
-
-        QString callId = QString("call_%1").arg(QDateTime::currentMSecsSinceEpoch());
-        CallData callData;
-        callData.callId = callId;
-        callData.remoteNumber = dest;
-
-        // Resolução inteligente da BINA (mostra nome do contato se salvo)
-        QString resolvedName = ContactsManager::instance().findContactNameByNumber(dest);
-        callData.remoteName = !resolvedName.isEmpty() ? resolvedName : dest;
-        callData.state = CallState::Calling;
-        callData.durationSeconds = 0;
-
-        m_calls.insert(callId, callData);
-        m_activeCallId = callId;
+        newCall->makeCall(destUri.toStdString(), prm);
 
         qInfo() << "[SipManager] SIP INVITE enviado para:" << destUri << "Contato:" << callData.remoteName;
         logSipMessage(QString("[SIP-CALL] >>> Enviando INVITE para %1 (Contato: %2)").arg(destUri, callData.remoteName), 3);
@@ -435,8 +564,13 @@ void SipManager::makeCall(const QString &destination) {
     } catch (pj::Error &err) {
         qWarning() << "[SipManager] Erro ao originar chamada:" << QString::fromStdString(err.info());
         if (m_currentCall) {
-            delete m_currentCall;
+            VxCall *failedCall = m_currentCall;
+            QString failedId = m_activeCallId;
             m_currentCall = nullptr;
+            m_activeCallId.clear();
+            m_calls.remove(failedId);
+            m_liveCalls.remove(failedCall);
+            try { delete failedCall; } catch (...) {}
         }
         emit callStateChanged("", CallState::Disconnected, QString("Falha: %1").arg(QString::fromStdString(err.reason)));
     }
@@ -466,26 +600,34 @@ void SipManager::answerCall(const QString &callId) {
 
 void SipManager::hangupCall(const QString &callId) {
     ensurePjThread();
-    Q_UNUSED(callId);
+    QString id = callId.isEmpty() ? m_activeCallId : callId;
     logSipMessage("[SIP-CALL] >>> Finalizando chamada (Enviando BYE / CANCEL)", 3);
     if (m_callDurationTimer && m_callDurationTimer->isActive()) {
         m_callDurationTimer->stop();
     }
 
     if (m_currentCall) {
-        try {
-            m_currentCall->stopCallRecording();
-            pj::CallOpParam prm(true);
-            prm.statusCode = PJSIP_SC_DECLINE;
-            m_currentCall->hangup(prm);
-        } catch (pj::Error &err) {
-            qWarning() << "[SipManager] Erro ao encerrar chamada PJSIP:" << QString::fromStdString(err.info());
+        VxCall *callToHangup = m_currentCall;
+        if (m_liveCalls.contains(callToHangup) && callToHangup->isRecording()) {
+            if (!id.isEmpty() && m_calls.contains(id) && m_calls[id].recordingPath.isEmpty()) {
+                m_calls[id].recordingPath = callToHangup->recordingFilePath();
+            }
+            callToHangup->stopCallRecording();
+            if (!id.isEmpty() && m_calls.contains(id)) {
+                m_calls[id].isRecording = false;
+            }
         }
+        safeHangupCall(callToHangup);
     }
 
-    if (!m_activeCallId.isEmpty()) {
-        m_calls[m_activeCallId].state = CallState::Disconnected;
-        emit callStateChanged(m_activeCallId, CallState::Disconnected, "Chamada encerrada");
+    if (!id.isEmpty() && m_calls.contains(id)) {
+        if (m_calls[id].state != CallState::Disconnected) {
+            m_calls[id].state = CallState::Disconnected;
+            emit callStateChanged(id, CallState::Disconnected, "Chamada encerrada");
+        }
+        if (m_activeCallId == id) {
+            m_activeCallId.clear();
+        }
     }
 }
 
@@ -516,10 +658,12 @@ void SipManager::muteCall(const QString &callId, bool mute) {
     ensurePjThread();
     QString id = callId.isEmpty() ? m_activeCallId : callId;
     try {
-        if (m_currentCall) {
+        if (m_currentCall && m_liveCalls.contains(m_currentCall)) {
             pj::CallInfo ci = m_currentCall->getInfo();
             for (unsigned i = 0; i < ci.media.size(); i++) {
-                if (ci.media[i].type == PJMEDIA_TYPE_AUDIO && m_currentCall->getMedia(i)) {
+                if (ci.media[i].type == PJMEDIA_TYPE_AUDIO &&
+                    ci.media[i].status == PJSUA_CALL_MEDIA_ACTIVE &&
+                    m_currentCall->getMedia(i)) {
                     pj::AudioMedia *aud_med = static_cast<pj::AudioMedia*>(m_currentCall->getMedia(i));
                     if (mute) {
                         pj::Endpoint::instance().audDevManager().getCaptureDevMedia().stopTransmit(*aud_med);
@@ -621,16 +765,33 @@ void SipManager::handleRegState(int statusCode, const QString &reason) {
 }
 
 void SipManager::handleIncomingCall(VxCall *call, const QString &callId, const QString &remoteUri, const QString &remoteContact) {
-    if (m_currentCall && m_currentCall != call) {
-        pj::CallOpParam prm;
+    Q_UNUSED(remoteContact);
+    if (!call) return;
+
+    if ((m_currentCall && m_currentCall != call && hasActiveCall()) || m_presence == UserPresence::DoNotDisturb) {
+        call->markDestroyScheduled();
+        pj::CallOpParam prm(true);
         prm.statusCode = PJSIP_SC_BUSY_HERE;
-        try { call->hangup(prm); } catch (...) {}
-        delete call;
+        try {
+            ensurePjThread();
+            call->hangup(prm);
+        } catch (...) {}
+        QTimer::singleShot(150, this, [call]() {
+            if (s_pjInitialized) {
+                ensurePjThread();
+            }
+            try { delete call; } catch (...) {}
+        });
         return;
     }
 
+    QString effectiveId = callId.isEmpty()
+        ? QString("inc_%1").arg(QDateTime::currentMSecsSinceEpoch())
+        : callId;
+    call->setAppCallId(effectiveId);
+    m_liveCalls.insert(call);
     m_currentCall = call;
-    m_activeCallId = callId;
+    m_activeCallId = effectiveId;
 
     QString callerNumber = remoteUri;
     int colonPos = callerNumber.indexOf(':');
@@ -644,26 +805,48 @@ void SipManager::handleIncomingCall(VxCall *call, const QString &callId, const Q
     QString callerName = !resolvedName.isEmpty() ? resolvedName : callerNumber;
 
     CallData cd;
-    cd.callId = callId;
+    cd.callId = effectiveId;
     cd.remoteNumber = callerNumber;
     cd.remoteName = callerName;
     cd.state = CallState::Incoming;
-    m_calls.insert(callId, cd);
+    m_calls.insert(effectiveId, cd);
 
-    emit incomingCall(callId, callerNumber, callerName);
+    emit incomingCall(effectiveId, callerNumber, callerName);
     logSipMessage(QString("[SIP-CALL] <<< Chamada Recebida (INVITE) de %1 (%2)").arg(callerName, callerNumber), 3);
-    emit callStateChanged(callId, CallState::Incoming, QString("Chamada de %1 (%2)").arg(callerName, callerNumber));
+    emit callStateChanged(effectiveId, CallState::Incoming, QString("Chamada de %1 (%2)").arg(callerName, callerNumber));
 }
 
 void SipManager::handleCallState(VxCall *call, const QString &pjsipCallId, int invState, const QString &stateText, const QString &lastReason) {
-    Q_UNUSED(pjsipCallId);
+    if (!call || !m_liveCalls.contains(call)) {
+        return;
+    }
     qInfo() << "[SipManager] Estado da chamada alterado:" << invState << stateText << "Motivo:" << lastReason;
     logSipMessage(QString("[SIP-CALL] Estado da Chamada: %1 (%2) Motivo: %3").arg(stateText).arg(invState).arg(lastReason), 3);
 
-    if (m_activeCallId.isEmpty()) {
-        m_activeCallId = QString("call_%1").arg(QDateTime::currentMSecsSinceEpoch());
+    QString id = call->appCallId();
+    if (id.isEmpty()) {
+        id = !pjsipCallId.isEmpty() ? pjsipCallId : m_activeCallId;
+        if (id.isEmpty()) {
+            id = QString("call_%1").arg(QDateTime::currentMSecsSinceEpoch());
+        }
+        call->setAppCallId(id);
     }
-    QString id = m_activeCallId;
+
+    // Se este evento pertence a uma chamada antiga já substituída por uma nova ligação,
+    // apenas libera seus recursos sem sobrescrever nem encerrar a nova chamada ativa.
+    if (m_currentCall && call != m_currentCall) {
+        if (invState == PJSIP_INV_STATE_DISCONNECTED) {
+            if (call->isRecording()) {
+                call->stopCallRecording();
+            }
+            if (m_calls.contains(id)) {
+                m_calls[id].state = CallState::Disconnected;
+                m_calls[id].isRecording = false;
+            }
+            scheduleCallDestroy(call);
+        }
+        return;
+    }
 
     if (!m_calls.contains(id)) {
         CallData cd;
@@ -703,24 +886,28 @@ void SipManager::handleCallState(VxCall *call, const QString &pjsipCallId, int i
         break;
 
     case PJSIP_INV_STATE_DISCONNECTED: {
+        bool alreadyNotified = (m_calls[id].state == CallState::Disconnected);
         m_calls[id].state = CallState::Disconnected;
         if (m_callDurationTimer && m_callDurationTimer->isActive()) {
             m_callDurationTimer->stop();
         }
-        if (call && call->isRecording()) {
+        if (call->isRecording()) {
+            if (m_calls[id].recordingPath.isEmpty()) {
+                m_calls[id].recordingPath = call->recordingFilePath();
+            }
             call->stopCallRecording();
             m_calls[id].isRecording = false;
         }
 
-        QString reasonMsg = lastReason.isEmpty() ? "Chamada encerrada" : QString("Encerrada (%1)").arg(lastReason);
-        emit callStateChanged(id, CallState::Disconnected, reasonMsg);
-
-        if (call == m_currentCall) {
-            m_currentCall = nullptr;
+        if (!alreadyNotified) {
+            QString reasonMsg = lastReason.isEmpty() ? "Chamada encerrada" : QString("Encerrada (%1)").arg(lastReason);
+            emit callStateChanged(id, CallState::Disconnected, reasonMsg);
         }
-        QTimer::singleShot(100, [call]() {
-            try { delete call; } catch (...) {}
-        });
+
+        if (m_activeCallId == id) {
+            m_activeCallId.clear();
+        }
+        scheduleCallDestroy(call);
         break;
     }
     default:
@@ -759,6 +946,15 @@ void SipManager::registerAccount(const SipAccountConfig &account) {
 
     try {
         if (m_account) {
+            const QList<VxCall*> callsToClose = m_liveCalls.values();
+            m_liveCalls.clear();
+            m_currentCall = nullptr;
+            for (VxCall *c : callsToClose) {
+                if (!c) continue;
+                c->markDestroyScheduled();
+                try { c->stopCallRecording(); } catch (...) {}
+                try { delete c; } catch (...) {}
+            }
             delete m_account;
             m_account = nullptr;
         }
@@ -792,6 +988,15 @@ void SipManager::unregisterAccount() {
     logSipMessage("[SIP-REG] >>> Desregistrando conta SIP ativa...", 3);
     try {
         if (m_account) {
+            const QList<VxCall*> callsToClose = m_liveCalls.values();
+            m_liveCalls.clear();
+            m_currentCall = nullptr;
+            for (VxCall *c : callsToClose) {
+                if (!c) continue;
+                c->markDestroyScheduled();
+                try { c->stopCallRecording(); } catch (...) {}
+                try { delete c; } catch (...) {}
+            }
             delete m_account;
             m_account = nullptr;
         }
@@ -852,14 +1057,25 @@ QString SipManager::currentAccountName() const {
 }
 
 bool SipManager::hasActiveCall() const {
-    return !m_activeCallId.isEmpty() && m_calls.contains(m_activeCallId);
+    if (m_activeCallId.isEmpty() || !m_calls.contains(m_activeCallId)) {
+        return false;
+    }
+    const CallState st = m_calls.value(m_activeCallId).state;
+    return st != CallState::Idle && st != CallState::Disconnected;
 }
 
 SipManager::CallData SipManager::activeCall() const {
-    if (hasActiveCall()) {
+    if (!m_activeCallId.isEmpty() && m_calls.contains(m_activeCallId)) {
         return m_calls.value(m_activeCallId);
     }
     return CallData();
+}
+
+SipManager::CallData SipManager::callData(const QString &callId) const {
+    if (!callId.isEmpty() && m_calls.contains(callId)) {
+        return m_calls.value(callId);
+    }
+    return activeCall();
 }
 
 void SipManager::onCallTimerTick() {
@@ -888,21 +1104,175 @@ SipManager::BlfState SipManager::blfStatus(const QString &extension) const {
     return m_blfStates.value(extension.trimmed(), BlfState::Offline);
 }
 
+namespace {
+QString decodePjDeviceName(const std::string &raw) {
+    QByteArray bytes(raw.data(), static_cast<qsizetype>(raw.size()));
+    QString utf8 = QString::fromUtf8(bytes);
+    if (utf8.contains(QChar::ReplacementCharacter)) {
+        return QString::fromLocal8Bit(bytes).trimmed();
+    }
+    return utf8.trimmed();
+}
+
+bool isGenericAudioAlias(const QString &name) {
+    const QString lower = name.trimmed().toLower();
+    return lower.isEmpty() ||
+           lower == "default" ||
+           lower == "sysdefault" ||
+           lower == "pulse" ||
+           lower == "pipewire" ||
+           lower == "null" ||
+           lower.contains("sound mapper") ||
+           lower.contains("mapeador de som") ||
+           lower == "wave mapper" ||
+           lower.startsWith("primary sound");
+}
+
+QString stripUiDevicePrefix(const QString &label) {
+    QString clean = label.trimmed();
+    const QStringList prefixes = {
+        "🎧 Headset USB: ",
+        "🎧 ",
+        "🎙 ",
+        "🔊 "
+    };
+    for (const QString &p : prefixes) {
+        if (clean.startsWith(p)) {
+            clean = clean.mid(p.size()).trimmed();
+        }
+    }
+    return clean;
+}
+} // namespace
+
+QStringList SipManager::availableInputDevices(bool refresh) {
+    QStringList result;
+    if (!m_endpoint || !s_pjInitialized) return result;
+    ensurePjThread();
+    try {
+        auto &audMgr = m_endpoint->audDevManager();
+        if (refresh) {
+            try { audMgr.refreshDevs(); } catch (...) {}
+        }
+        const auto devs = audMgr.enumDev2();
+        for (const auto &d : devs) {
+            if (d.inputCount == 0) continue;
+            QString name = decodePjDeviceName(d.name);
+            if (isGenericAudioAlias(name)) continue;
+            if (!result.contains(name, Qt::CaseInsensitive)) {
+                result.append(name);
+            }
+        }
+    } catch (pj::Error &err) {
+        qWarning() << "[SipManager] Erro ao enumerar dispositivos de entrada:" << QString::fromStdString(err.info());
+    }
+    return result;
+}
+
+QStringList SipManager::availableOutputDevices(bool refresh) {
+    QStringList result;
+    if (!m_endpoint || !s_pjInitialized) return result;
+    ensurePjThread();
+    try {
+        auto &audMgr = m_endpoint->audDevManager();
+        if (refresh) {
+            try { audMgr.refreshDevs(); } catch (...) {}
+        }
+        const auto devs = audMgr.enumDev2();
+        for (const auto &d : devs) {
+            if (d.outputCount == 0) continue;
+            QString name = decodePjDeviceName(d.name);
+            if (isGenericAudioAlias(name)) continue;
+            if (!result.contains(name, Qt::CaseInsensitive)) {
+                result.append(name);
+            }
+        }
+    } catch (pj::Error &err) {
+        qWarning() << "[SipManager] Erro ao enumerar dispositivos de saída:" << QString::fromStdString(err.info());
+    }
+    return result;
+}
+
 void SipManager::setAudioProcessing(bool aec, bool agc, bool vad) {
-    Q_UNUSED(aec);
     Q_UNUSED(agc);
     Q_UNUSED(vad);
+    if (!m_endpoint || !s_pjInitialized) return;
     ensurePjThread();
+    try {
+        m_endpoint->audDevManager().setEcOptions(aec ? 200 : 0, PJMEDIA_ECHO_DEFAULT);
+    } catch (...) {}
     qInfo() << "[SipManager] DSP PJSIP configurado: AEC=" << aec << "AGC=" << agc << "VAD=" << vad;
 }
 
 void SipManager::setAudioDevices(const QString &inputDev, const QString &outputDev) {
+    if (!m_endpoint || !s_pjInitialized) return;
     ensurePjThread();
-    qInfo() << "[SipManager] Dispositivos de Áudio: Entrada=" << inputDev << "Saída=" << outputDev;
+
+    const QString cleanIn = stripUiDevicePrefix(inputDev);
+    const QString cleanOut = stripUiDevicePrefix(outputDev);
+
+    try {
+        auto &audMgr = m_endpoint->audDevManager();
+        try { audMgr.refreshDevs(); } catch (...) {}
+        const auto devs = audMgr.enumDev2();
+
+        auto findDeviceIndex = [&](const QString &target, bool wantInput) -> int {
+            if (target.isEmpty() ||
+                target.compare("Padrão do Sistema", Qt::CaseInsensitive) == 0 ||
+                target.compare("Dispositivo Padrão", Qt::CaseInsensitive) == 0) {
+                return wantInput ? PJMEDIA_AUD_DEFAULT_CAPTURE_DEV : PJMEDIA_AUD_DEFAULT_PLAYBACK_DEV;
+            }
+            int partialMatch = -999;
+            for (size_t i = 0; i < devs.size(); ++i) {
+                if (wantInput && devs[i].inputCount == 0) continue;
+                if (!wantInput && devs[i].outputCount == 0) continue;
+                const QString pjName = decodePjDeviceName(devs[i].name);
+                if (pjName.isEmpty()) continue;
+                if (pjName.compare(target, Qt::CaseInsensitive) == 0) {
+                    return static_cast<int>(i);
+                }
+                // WinMM no Windows trunca nomes de áudio em 31 caracteres; permite casar prefixo/subtexto
+                if (partialMatch == -999) {
+                    if ((pjName.length() >= 10 && target.startsWith(pjName, Qt::CaseInsensitive)) ||
+                        target.contains(pjName, Qt::CaseInsensitive) ||
+                        pjName.contains(target, Qt::CaseInsensitive)) {
+                        partialMatch = static_cast<int>(i);
+                    }
+                }
+            }
+            if (partialMatch != -999) {
+                return partialMatch;
+            }
+            return wantInput ? PJMEDIA_AUD_DEFAULT_CAPTURE_DEV : PJMEDIA_AUD_DEFAULT_PLAYBACK_DEV;
+        };
+
+        const int capId = findDeviceIndex(cleanIn, true);
+        const int playId = findDeviceIndex(cleanOut, false);
+
+        try { audMgr.setCaptureDev(capId); } catch (pj::Error &e) {
+            qWarning() << "[SipManager] Falha ao definir dispositivo de entrada:" << QString::fromStdString(e.info());
+        }
+        try { audMgr.setPlaybackDev(playId); } catch (pj::Error &e) {
+            qWarning() << "[SipManager] Falha ao definir dispositivo de saída:" << QString::fromStdString(e.info());
+        }
+        qInfo() << "[SipManager] Dispositivos de Áudio aplicados: Entrada=" << cleanIn << "(id" << capId << ")"
+                << "Saída=" << cleanOut << "(id" << playId << ")";
+    } catch (pj::Error &err) {
+        qWarning() << "[SipManager] Erro ao aplicar dispositivos de áudio:" << QString::fromStdString(err.info());
+    }
 }
 
 void SipManager::setAudioVolume(int inputVol, int outputVol) {
+    if (!m_endpoint || !s_pjInitialized) return;
     ensurePjThread();
+    const float inLevel = qBound(0, inputVol, 100) / 80.0f;
+    const float outLevel = qBound(0, outputVol, 100) / 85.0f;
+    try {
+        m_endpoint->audDevManager().getCaptureDevMedia().adjustTxLevel(inLevel);
+    } catch (...) {}
+    try {
+        m_endpoint->audDevManager().getPlaybackDevMedia().adjustRxLevel(outLevel);
+    } catch (...) {}
     qInfo() << "[SipManager] Volume de Áudio: Microfone=" << inputVol << "% Alto-falante=" << outputVol << "%";
 }
 

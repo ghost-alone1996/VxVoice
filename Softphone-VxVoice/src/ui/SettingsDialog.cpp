@@ -23,11 +23,110 @@
 #include <QGuiApplication>
 #include <QSpinBox>
 #include <QDateTime>
+#include <QStandardPaths>
+#include <QtEndian>
+#include <cstring>
 
 #ifdef HAVE_QT_MULTIMEDIA
 #include <QMediaDevices>
 #include <QAudioDevice>
+#include <QAudioFormat>
+#include <QAudioSource>
+#include <QMediaPlayer>
+#include <QAudioOutput>
 #endif
+
+namespace {
+bool isHeadsetOrUsbDevice(const QString &desc) {
+    return desc.contains("USB", Qt::CaseInsensitive) ||
+           desc.contains("Headset", Qt::CaseInsensitive) ||
+           desc.contains("Headphone", Qt::CaseInsensitive) ||
+           desc.contains("Fone", Qt::CaseInsensitive) ||
+           desc.contains("Bluetooth", Qt::CaseInsensitive) ||
+           desc.contains("Hands-Free", Qt::CaseInsensitive) ||
+           desc.contains("Jabra", Qt::CaseInsensitive) ||
+           desc.contains("Plantronics", Qt::CaseInsensitive) ||
+           desc.contains("Poly", Qt::CaseInsensitive) ||
+           desc.contains("Logitech", Qt::CaseInsensitive) ||
+           desc.contains("JBL", Qt::CaseInsensitive);
+}
+
+void addUniqueAudioComboItem(QComboBox *combo, const QString &rawName, bool isInput) {
+    const QString trimmed = rawName.trimmed();
+    if (trimmed.isEmpty()) return;
+
+    for (int i = 0; i < combo->count(); ++i) {
+        const QString existingRaw = combo->itemData(i, Qt::UserRole).toString();
+        if (existingRaw.compare(trimmed, Qt::CaseInsensitive) == 0) {
+            return;
+        }
+        // Evita duplicar nomes truncados em 31 chars vindos do driver WinMM do PJSIP
+        if (trimmed.length() >= 12 && existingRaw.startsWith(trimmed, Qt::CaseInsensitive)) {
+            return;
+        }
+        if (existingRaw.length() >= 12 && trimmed.startsWith(existingRaw, Qt::CaseInsensitive)) {
+            return;
+        }
+    }
+
+    const bool usbOrHeadset = isHeadsetOrUsbDevice(trimmed);
+    const QString icon = usbOrHeadset ? "🎧" : (isInput ? "🎙" : "🔊");
+    combo->addItem(QString("%1 %2").arg(icon, trimmed), trimmed);
+}
+
+int findAudioComboIndex(QComboBox *combo, const QString &savedValue) {
+    const QString val = savedValue.trimmed();
+    if (val.isEmpty() ||
+        val.compare("Padrão do Sistema", Qt::CaseInsensitive) == 0 ||
+        val.compare("Dispositivo Padrão", Qt::CaseInsensitive) == 0) {
+        return 0;
+    }
+    int idx = combo->findData(val, Qt::UserRole, Qt::MatchFixedString);
+    if (idx >= 0) return idx;
+    idx = combo->findText(val, Qt::MatchFixedString);
+    if (idx >= 0) return idx;
+    for (int i = 1; i < combo->count(); ++i) {
+        const QString raw = combo->itemData(i, Qt::UserRole).toString();
+        if (raw.contains(val, Qt::CaseInsensitive) || val.contains(raw, Qt::CaseInsensitive)) {
+            return i;
+        }
+    }
+    return 0;
+}
+
+QByteArray buildWavFileFromPcm16(const QByteArray &pcm16Data, int sampleRate, int channels) {
+    const quint32 dataSize = static_cast<quint32>(pcm16Data.size());
+    const quint32 byteRate = static_cast<quint32>(sampleRate * channels * 2);
+    const quint16 blockAlign = static_cast<quint16>(channels * 2);
+    const quint32 chunkSize = 36 + dataSize;
+
+    QByteArray wav;
+    wav.reserve(44 + pcm16Data.size());
+    wav.append("RIFF", 4);
+    quint32 leChunkSize = qToLittleEndian(chunkSize);
+    wav.append(reinterpret_cast<const char*>(&leChunkSize), 4);
+    wav.append("WAVEfmt ", 8);
+    quint32 leSubchunk1 = qToLittleEndian(quint32(16));
+    wav.append(reinterpret_cast<const char*>(&leSubchunk1), 4);
+    quint16 leAudioFmt = qToLittleEndian(quint16(1)); // PCM
+    wav.append(reinterpret_cast<const char*>(&leAudioFmt), 2);
+    quint16 leChannels = qToLittleEndian(static_cast<quint16>(channels));
+    wav.append(reinterpret_cast<const char*>(&leChannels), 2);
+    quint32 leSampleRate = qToLittleEndian(static_cast<quint32>(sampleRate));
+    wav.append(reinterpret_cast<const char*>(&leSampleRate), 4);
+    quint32 leByteRate = qToLittleEndian(byteRate);
+    wav.append(reinterpret_cast<const char*>(&leByteRate), 4);
+    quint16 leBlockAlign = qToLittleEndian(blockAlign);
+    wav.append(reinterpret_cast<const char*>(&leBlockAlign), 2);
+    quint16 leBitsPerSample = qToLittleEndian(quint16(16));
+    wav.append(reinterpret_cast<const char*>(&leBitsPerSample), 2);
+    wav.append("data", 4);
+    quint32 leDataSize = qToLittleEndian(dataSize);
+    wav.append(reinterpret_cast<const char*>(&leDataSize), 4);
+    wav.append(pcm16Data);
+    return wav;
+}
+} // namespace
 
 SettingsDialog::SettingsDialog(QWidget *parent)
     : QDialog(parent) {
@@ -39,6 +138,14 @@ SettingsDialog::SettingsDialog(QWidget *parent)
 }
 
 SettingsDialog::~SettingsDialog() {
+#ifdef HAVE_QT_MULTIMEDIA
+    if (m_audioTestSource) {
+        m_audioTestSource->stop();
+    }
+    if (m_audioTestPlayer) {
+        m_audioTestPlayer->stop();
+    }
+#endif
     SoundManager::instance().stopPreview();
 }
 
@@ -165,11 +272,12 @@ QWidget* SettingsDialog::createAudioTab() {
     auto formLayout = new QFormLayout();
     formLayout->setSpacing(10);
 
-    // Entrada com botão de detecção Hot-Plug USB
+    // Entrada com botão de atualização e detecção automática Hot-Plug
     auto inDevLayout = new QHBoxLayout();
     m_comboInputDevice = new QComboBox(widget);
-    m_btnRefreshDevices = new QPushButton("🔄 Atualizar USB", widget);
-    m_btnRefreshDevices->setToolTip("Escanear portas USB e listar headsets conectados");
+    m_comboInputDevice->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_btnRefreshDevices = new QPushButton("🔄 Atualizar", widget);
+    m_btnRefreshDevices->setToolTip("Atualizar lista de dispositivos de áudio e voz conectados ao computador");
     m_btnRefreshDevices->setCursor(Qt::PointingHandCursor);
     connect(m_btnRefreshDevices, &QPushButton::clicked, this, &SettingsDialog::refreshAudioDeviceLists);
 
@@ -177,6 +285,13 @@ QWidget* SettingsDialog::createAudioTab() {
     inDevLayout->addWidget(m_btnRefreshDevices);
 
     m_comboOutputDevice = new QComboBox(widget);
+    m_comboOutputDevice->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+
+#ifdef HAVE_QT_MULTIMEDIA
+    m_mediaDevices = new QMediaDevices(this);
+    connect(m_mediaDevices, &QMediaDevices::audioInputsChanged, this, &SettingsDialog::refreshAudioDeviceLists);
+    connect(m_mediaDevices, &QMediaDevices::audioOutputsChanged, this, &SettingsDialog::refreshAudioDeviceLists);
+#endif
 
     // Volume Microfone
     auto inputVolLayout = new QHBoxLayout();
@@ -249,118 +364,140 @@ QWidget* SettingsDialog::createAudioTab() {
 }
 
 void SettingsDialog::refreshAudioDeviceLists() {
-    QString currentIn = m_comboInputDevice->currentText();
-    QString currentOut = m_comboOutputDevice->currentText();
+    QString currentIn = m_comboInputDevice->currentData(Qt::UserRole).toString();
+    if (currentIn.isEmpty()) currentIn = m_comboInputDevice->currentText();
+    if (currentIn.isEmpty()) currentIn = SettingsManager::instance().inputDevice();
+
+    QString currentOut = m_comboOutputDevice->currentData(Qt::UserRole).toString();
+    if (currentOut.isEmpty()) currentOut = m_comboOutputDevice->currentText();
+    if (currentOut.isEmpty()) currentOut = SettingsManager::instance().outputDevice();
 
     m_comboInputDevice->clear();
     m_comboOutputDevice->clear();
 
-    m_comboInputDevice->addItem("Padrão do Sistema");
-    m_comboOutputDevice->addItem("Padrão do Sistema");
+    m_comboInputDevice->addItem("Padrão do Sistema", "Padrão do Sistema");
+    m_comboOutputDevice->addItem("Padrão do Sistema", "Padrão do Sistema");
 
-    struct DevInfo {
-        QString name;
-        QString desc;
-        bool isUsb{false};
-    };
-
-    auto scanDevices = [](const QString &type) -> QList<DevInfo> {
-        QList<DevInfo> list;
-        QProcess proc;
-        proc.start("pactl", {"list", type});
-        if (proc.waitForFinished(2500)) {
-            QString output = QString::fromUtf8(proc.readAllStandardOutput());
-            QStringList blocks = output.split(QRegularExpression("\n(?:Fonte|Source|Destino|Sink) #\\d+"));
-            for (const QString &b : blocks) {
-                if (b.trimmed().isEmpty()) continue;
-                QRegularExpression nameRegex(R"raw((?:Nome|Name):\s*(.+))raw");
-                QRegularExpression descRegex(R"raw((?:Descrição|Description):\s*(.+))raw");
-                QRegularExpression busRegex(R"raw(device\.bus\s*=\s*"([^"]+)")raw");
-                QRegularExpression prodRegex(R"raw(device\.product\.name\s*=\s*"([^"]+)")raw");
-
-                auto nameMatch = nameRegex.match(b);
-                auto descMatch = descRegex.match(b);
-                auto busMatch = busRegex.match(b);
-                auto prodMatch = prodRegex.match(b);
-
-                QString name = nameMatch.hasMatch() ? nameMatch.captured(1).trimmed() : "";
-                QString desc = descMatch.hasMatch() ? descMatch.captured(1).trimmed() : "";
-                QString bus = busMatch.hasMatch() ? busMatch.captured(1).trimmed() : "";
-                QString prod = prodMatch.hasMatch() ? prodMatch.captured(1).trimmed() : "";
-
-                if (name.contains(".monitor") || name.isEmpty()) continue;
-
-                DevInfo item;
-                item.name = name;
-                item.desc = !desc.isEmpty() ? desc : (!prod.isEmpty() ? prod : name);
-                item.isUsb = (bus == "usb" || name.contains(".usb") || item.desc.contains("usb", Qt::CaseInsensitive));
-                list.append(item);
-            }
-        }
-        return list;
-    };
-
-    auto sources = scanDevices("sources");
-    for (const auto &s : sources) {
-        QString label = s.isUsb ? QString("🎧 Headset USB: %1").arg(s.desc)
-                                : QString("🎙 %1").arg(s.desc);
-        m_comboInputDevice->addItem(label, s.name);
+    // 1. Enumeração nativa multiplataforma (WASAPI no Windows / PipeWire-PulseAudio no Linux) via Qt Multimedia
+#ifdef HAVE_QT_MULTIMEDIA
+    const auto audioInputs = QMediaDevices::audioInputs();
+    for (const QAudioDevice &dev : audioInputs) {
+        addUniqueAudioComboItem(m_comboInputDevice, dev.description(), true);
     }
 
-    auto sinks = scanDevices("sinks");
-    for (const auto &s : sinks) {
-        QString label = s.isUsb ? QString("🎧 Headset USB: %1").arg(s.desc)
-                                : QString("🔊 %1").arg(s.desc);
-        m_comboOutputDevice->addItem(label, s.name);
+    const auto audioOutputs = QMediaDevices::audioOutputs();
+    for (const QAudioDevice &dev : audioOutputs) {
+        addUniqueAudioComboItem(m_comboOutputDevice, dev.description(), false);
+    }
+#endif
+
+    // 2. Complemento via motor de áudio do PJSIP (AudDevManager)
+    const QStringList pjInputs = SipManager::instance().availableInputDevices(true);
+    for (const QString &inName : pjInputs) {
+        addUniqueAudioComboItem(m_comboInputDevice, inName, true);
     }
 
-    // Se nenhum dispositivo adicional foi encontrado, tenta ler ALSA cards
+    const QStringList pjOutputs = SipManager::instance().availableOutputDevices(false);
+    for (const QString &outName : pjOutputs) {
+        addUniqueAudioComboItem(m_comboOutputDevice, outName, false);
+    }
+
+#ifdef Q_OS_LINUX
+    // 3. Fallback adicional no Linux via PulseAudio/PipeWire CLI e ALSA caso QtMultimedia não esteja presente
     if (m_comboInputDevice->count() <= 1 || m_comboOutputDevice->count() <= 1) {
-        QFile file("/proc/asound/cards");
-        if (file.open(QIODevice::ReadOnly | QIODevice::Text)) {
-            QString content = QString::fromUtf8(file.readAll());
-            QStringList lines = content.split('\n');
-            for (const QString &line : lines) {
-                if (line.contains("USB-Audio") || line.contains("Quantum")) {
-                    QString usbDev = line.section(':', 1).trimmed();
-                    if (!usbDev.isEmpty()) {
-                        m_comboInputDevice->addItem(QString("🎧 Headset USB: %1").arg(usbDev));
-                        m_comboOutputDevice->addItem(QString("🎧 Headset USB: %1").arg(usbDev));
-                    }
+        auto scanLinuxDevices = [](const QString &type) -> QStringList {
+            QStringList list;
+            QProcess proc;
+            proc.start("pactl", {"list", type});
+            if (proc.waitForFinished(1500)) {
+                const QString output = QString::fromUtf8(proc.readAllStandardOutput());
+                const QStringList blocks = output.split(QRegularExpression("\n(?:Fonte|Source|Destino|Sink) #\\d+"));
+                for (const QString &b : blocks) {
+                    if (b.trimmed().isEmpty()) continue;
+                    QRegularExpression nameRegex(R"raw((?:Nome|Name):\s*(.+))raw");
+                    QRegularExpression descRegex(R"raw((?:Descrição|Description):\s*(.+))raw");
+                    auto nameMatch = nameRegex.match(b);
+                    auto descMatch = descRegex.match(b);
+                    const QString name = nameMatch.hasMatch() ? nameMatch.captured(1).trimmed() : "";
+                    const QString desc = descMatch.hasMatch() ? descMatch.captured(1).trimmed() : "";
+                    if (name.contains(".monitor") || name.isEmpty()) continue;
+                    list.append(!desc.isEmpty() ? desc : name);
                 }
             }
+            return list;
+        };
+
+        for (const QString &s : scanLinuxDevices("sources")) {
+            addUniqueAudioComboItem(m_comboInputDevice, s, true);
+        }
+        for (const QString &s : scanLinuxDevices("sinks")) {
+            addUniqueAudioComboItem(m_comboOutputDevice, s, false);
         }
     }
+#endif
 
-    int idxIn = m_comboInputDevice->findText(currentIn);
-    if (idxIn >= 0) m_comboInputDevice->setCurrentIndex(idxIn);
-
-    int idxOut = m_comboOutputDevice->findText(currentOut);
-    if (idxOut >= 0) m_comboOutputDevice->setCurrentIndex(idxOut);
+    m_comboInputDevice->setCurrentIndex(findAudioComboIndex(m_comboInputDevice, currentIn));
+    m_comboOutputDevice->setCurrentIndex(findAudioComboIndex(m_comboOutputDevice, currentOut));
 }
 
 void SettingsDialog::onTestAudio() {
     m_btnTestAudio->setEnabled(false);
-    m_lblAudioTestStatus->setText("Tocando sinal de áudio nos alto-falantes...");
+    m_lblAudioTestStatus->setText("Tocando sinal de áudio no dispositivo selecionado...");
     m_lblAudioTestStatus->setStyleSheet("color: #3498DB; font-weight: bold; font-size: 11px;");
-    SoundManager::instance().playPreview("Cisco Ringtone 1");
+
+#ifdef HAVE_QT_MULTIMEDIA
+    QAudioDevice selectedOut = QMediaDevices::defaultAudioOutput();
+    const QString wantedOut = m_comboOutputDevice->currentData(Qt::UserRole).toString();
+    if (!wantedOut.isEmpty() && wantedOut != "Padrão do Sistema") {
+        for (const QAudioDevice &dev : QMediaDevices::audioOutputs()) {
+            if (dev.description().compare(wantedOut, Qt::CaseInsensitive) == 0) {
+                selectedOut = dev;
+                break;
+            }
+        }
+    }
+
+    if (!m_audioTestPlayer) {
+        m_audioTestPlayer = new QMediaPlayer(this);
+        m_audioTestOutput = new QAudioOutput(this);
+        m_audioTestPlayer->setAudioOutput(m_audioTestOutput);
+    }
+    m_audioTestPlayer->stop();
+    m_audioTestOutput->setDevice(selectedOut);
+    m_audioTestOutput->setVolume(qBound(0, m_sliderOutputVolume->value(), 100) / 100.0f);
+    const QString samplePath = SoundManager::instance().ringtoneFilePath(SettingsManager::instance().ringtone());
+    m_audioTestPlayer->setSource(QUrl::fromLocalFile(samplePath));
+    m_audioTestPlayer->play();
+
+    QTimer::singleShot(2500, this, [this]() {
+        if (m_audioTestPlayer) {
+            m_audioTestPlayer->stop();
+        }
+        m_btnTestAudio->setEnabled(true);
+        m_lblAudioTestStatus->setText("✓ Teste de alto-falantes concluído!");
+        m_lblAudioTestStatus->setStyleSheet("color: #2ECC71; font-weight: bold; font-size: 11px;");
+    });
+#else
+    SoundManager::instance().playPreview("Toque 1");
     QTimer::singleShot(2500, this, [this]() {
         SoundManager::instance().stopPreview();
         m_btnTestAudio->setEnabled(true);
         m_lblAudioTestStatus->setText("✓ Teste de alto-falantes concluído!");
         m_lblAudioTestStatus->setStyleSheet("color: #2ECC71; font-weight: bold; font-size: 11px;");
     });
+#endif
 }
 
 void SettingsDialog::onTestVoice() {
     if (m_voiceCountdownTimer && m_voiceCountdownTimer->isActive()) {
         m_voiceCountdownTimer->stop();
-        if (m_voiceRecProcess) {
-            m_voiceRecProcess->kill();
-        }
-        if (m_voicePlayProcess) {
-            m_voicePlayProcess->kill();
-        }
+#ifdef HAVE_QT_MULTIMEDIA
+        if (m_audioTestSource) m_audioTestSource->stop();
+        if (m_audioTestPlayer) m_audioTestPlayer->stop();
+#endif
+        if (m_voiceRecProcess) m_voiceRecProcess->kill();
+        if (m_voicePlayProcess) m_voicePlayProcess->kill();
+
         m_btnTestVoice->setText("🎤 Testar Microfone (Falar e Ouvir)");
         m_btnTestVoice->setStyleSheet("");
         m_lblAudioTestStatus->setText("Teste de voz cancelado.");
@@ -368,9 +505,145 @@ void SettingsDialog::onTestVoice() {
         return;
     }
 
-    const QString testFile = "/tmp/vxvoice_test_mic.wav";
+    const QString testFile = QDir::tempPath() + "/vxvoice_test_mic.wav";
     QFile::remove(testFile);
 
+#ifdef HAVE_QT_MULTIMEDIA
+    QAudioDevice selectedIn = QMediaDevices::defaultAudioInput();
+    const QString wantedIn = m_comboInputDevice->currentData(Qt::UserRole).toString();
+    if (!wantedIn.isEmpty() && wantedIn != "Padrão do Sistema") {
+        for (const QAudioDevice &dev : QMediaDevices::audioInputs()) {
+            if (dev.description().compare(wantedIn, Qt::CaseInsensitive) == 0) {
+                selectedIn = dev;
+                break;
+            }
+        }
+    }
+
+    if (selectedIn.isNull()) {
+        m_lblAudioTestStatus->setText("⚠ Nenhum microfone conectado foi encontrado no computador.");
+        m_lblAudioTestStatus->setStyleSheet("color: #E74C3C; font-weight: bold; font-size: 11px;");
+        return;
+    }
+
+    QAudioFormat fmt = selectedIn.preferredFormat();
+    QAudioFormat preferredInt16;
+    preferredInt16.setSampleRate(fmt.sampleRate() > 0 ? fmt.sampleRate() : 48000);
+    preferredInt16.setChannelCount(qBound(1, fmt.channelCount(), 2));
+    preferredInt16.setSampleFormat(QAudioFormat::Int16);
+    if (selectedIn.isFormatSupported(preferredInt16)) {
+        fmt = preferredInt16;
+    }
+
+    m_audioTestSampleRate = fmt.sampleRate() > 0 ? fmt.sampleRate() : 48000;
+    m_audioTestChannels = qMax(1, fmt.channelCount());
+    m_audioTestIsFloat = (fmt.sampleFormat() == QAudioFormat::Float);
+
+    if (m_audioTestSource) {
+        m_audioTestSource->stop();
+        delete m_audioTestSource;
+        m_audioTestSource = nullptr;
+    }
+    if (m_audioTestBuffer) {
+        m_audioTestBuffer->close();
+        delete m_audioTestBuffer;
+        m_audioTestBuffer = nullptr;
+    }
+
+    m_audioTestPcmData.clear();
+    m_audioTestBuffer = new QBuffer(&m_audioTestPcmData, this);
+    m_audioTestBuffer->open(QIODevice::WriteOnly | QIODevice::Truncate);
+
+    m_audioTestSource = new QAudioSource(selectedIn, fmt, this);
+    m_audioTestSource->setVolume(qBound(0, m_sliderInputVolume->value(), 100) / 100.0f);
+    m_audioTestSource->start(m_audioTestBuffer);
+
+    m_voiceCountdownSec = 3;
+    m_btnTestVoice->setText(QString("⏺ Gravando sua voz... (%1s)").arg(m_voiceCountdownSec));
+    m_btnTestVoice->setStyleSheet("background-color: #E74C3C; color: #FFFFFF; font-weight: bold; border-radius: 6px;");
+    m_lblAudioTestStatus->setText(QString("Fale agora em '%1'! Gravando 3 segundos...").arg(selectedIn.description()));
+    m_lblAudioTestStatus->setStyleSheet("color: #E67E22; font-weight: bold; font-size: 11px;");
+
+    if (!m_voiceCountdownTimer) {
+        m_voiceCountdownTimer = new QTimer(this);
+    }
+    m_voiceCountdownTimer->disconnect();
+    connect(m_voiceCountdownTimer, &QTimer::timeout, this, [this, testFile]() {
+        m_voiceCountdownSec--;
+        if (m_voiceCountdownSec > 0) {
+            m_btnTestVoice->setText(QString("⏺ Gravando sua voz... (%1s)").arg(m_voiceCountdownSec));
+            return;
+        }
+
+        m_voiceCountdownTimer->stop();
+        if (m_audioTestSource) {
+            m_audioTestSource->stop();
+        }
+        if (m_audioTestBuffer) {
+            m_audioTestBuffer->close();
+        }
+
+        QByteArray pcm16;
+        if (m_audioTestIsFloat) {
+            const int floatCount = m_audioTestPcmData.size() / static_cast<int>(sizeof(float));
+            pcm16.resize(floatCount * static_cast<int>(sizeof(qint16)));
+            const float *src = reinterpret_cast<const float*>(m_audioTestPcmData.constData());
+            qint16 *dst = reinterpret_cast<qint16*>(pcm16.data());
+            for (int i = 0; i < floatCount; ++i) {
+                float s = qBound(-1.0f, src[i], 1.0f);
+                qint16 v = static_cast<qint16>(s * 32767.0f);
+                dst[i] = qToLittleEndian(v);
+            }
+        } else {
+            pcm16 = m_audioTestPcmData;
+        }
+
+        QFile wavOut(testFile);
+        if (wavOut.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            wavOut.write(buildWavFileFromPcm16(pcm16, m_audioTestSampleRate, m_audioTestChannels));
+            wavOut.close();
+        }
+
+        QAudioDevice selectedOut = QMediaDevices::defaultAudioOutput();
+        const QString wantedOut = m_comboOutputDevice->currentData(Qt::UserRole).toString();
+        if (!wantedOut.isEmpty() && wantedOut != "Padrão do Sistema") {
+            for (const QAudioDevice &dev : QMediaDevices::audioOutputs()) {
+                if (dev.description().compare(wantedOut, Qt::CaseInsensitive) == 0) {
+                    selectedOut = dev;
+                    break;
+                }
+            }
+        }
+
+        m_btnTestVoice->setText("🔊 Reproduzindo sua voz gravada...");
+        m_btnTestVoice->setStyleSheet("background-color: #2980B9; color: #FFFFFF; font-weight: bold; border-radius: 6px;");
+        m_lblAudioTestStatus->setText("Ouça sua voz gravada nos fones/alto-falantes selecionados.");
+        m_lblAudioTestStatus->setStyleSheet("color: #3498DB; font-weight: bold; font-size: 11px;");
+
+        if (!m_audioTestPlayer) {
+            m_audioTestPlayer = new QMediaPlayer(this);
+            m_audioTestOutput = new QAudioOutput(this);
+            m_audioTestPlayer->setAudioOutput(m_audioTestOutput);
+        }
+        m_audioTestPlayer->disconnect(this);
+        connect(m_audioTestPlayer, &QMediaPlayer::playbackStateChanged, this, [this](QMediaPlayer::PlaybackState st) {
+            if (st == QMediaPlayer::StoppedState) {
+                m_btnTestVoice->setText("🎤 Testar Microfone (Falar e Ouvir)");
+                m_btnTestVoice->setStyleSheet("");
+                m_lblAudioTestStatus->setText("✓ Teste de microfone concluído com sucesso! Sua voz foi captada e reproduzida.");
+                m_lblAudioTestStatus->setStyleSheet("color: #2ECC71; font-weight: bold; font-size: 11px;");
+            }
+        });
+
+        m_audioTestPlayer->stop();
+        m_audioTestPlayer->setSource(QUrl());
+        m_audioTestOutput->setDevice(selectedOut);
+        m_audioTestOutput->setVolume(qBound(0, m_sliderOutputVolume->value(), 100) / 100.0f);
+        m_audioTestPlayer->setSource(QUrl::fromLocalFile(testFile));
+        m_audioTestPlayer->play();
+    });
+    m_voiceCountdownTimer->start(1000);
+#else
     m_voiceCountdownSec = 3;
     m_btnTestVoice->setText(QString("⏺ Gravando sua voz... (%1s)").arg(m_voiceCountdownSec));
     m_btnTestVoice->setStyleSheet("background-color: #E74C3C; color: #FFFFFF; font-weight: bold; border-radius: 6px;");
@@ -395,17 +668,12 @@ void SettingsDialog::onTestVoice() {
             m_btnTestVoice->setText(QString("⏺ Gravando sua voz... (%1s)").arg(m_voiceCountdownSec));
         } else {
             m_voiceCountdownTimer->stop();
-
             if (m_voiceRecProcess && m_voiceRecProcess->state() != QProcess::NotRunning) {
                 m_voiceRecProcess->terminate();
                 m_voiceRecProcess->waitForFinished(1000);
             }
-
             m_btnTestVoice->setText("🔊 Reproduzindo sua voz gravada...");
             m_btnTestVoice->setStyleSheet("background-color: #2980B9; color: #FFFFFF; font-weight: bold; border-radius: 6px;");
-            m_lblAudioTestStatus->setText("Ouça sua voz gravada nos fones/alto-falantes para conferir a fidelidade.");
-            m_lblAudioTestStatus->setStyleSheet("color: #3498DB; font-weight: bold; font-size: 11px;");
-
             if (!m_voicePlayProcess) {
                 m_voicePlayProcess = new QProcess(this);
             }
@@ -414,10 +682,9 @@ void SettingsDialog::onTestVoice() {
                     this, [this]() {
                 m_btnTestVoice->setText("🎤 Testar Microfone (Falar e Ouvir)");
                 m_btnTestVoice->setStyleSheet("");
-                m_lblAudioTestStatus->setText("✓ Teste de microfone concluído com sucesso! Sua voz foi captada e reproduzida.");
+                m_lblAudioTestStatus->setText("✓ Teste de microfone concluído com sucesso!");
                 m_lblAudioTestStatus->setStyleSheet("color: #2ECC71; font-weight: bold; font-size: 11px;");
             });
-
             m_voicePlayProcess->start("pw-play", {testFile});
             if (!m_voicePlayProcess->waitForStarted(800)) {
                 m_voicePlayProcess->start("paplay", {testFile});
@@ -425,6 +692,7 @@ void SettingsDialog::onTestVoice() {
         }
     });
     m_voiceCountdownTimer->start(1000);
+#endif
 }
 
 QWidget* SettingsDialog::createCodecsTab() {
@@ -901,11 +1169,8 @@ void SettingsDialog::loadSettings() {
     m_chkAutoGainControl->setChecked(sm.autoGainControl());
     m_chkVoiceActivityDetection->setChecked(sm.voiceActivityDetection());
 
-    int inIdx = m_comboInputDevice->findText(sm.inputDevice());
-    if (inIdx >= 0) m_comboInputDevice->setCurrentIndex(inIdx);
-
-    int outIdx = m_comboOutputDevice->findText(sm.outputDevice());
-    if (outIdx >= 0) m_comboOutputDevice->setCurrentIndex(outIdx);
+    m_comboInputDevice->setCurrentIndex(findAudioComboIndex(m_comboInputDevice, sm.inputDevice()));
+    m_comboOutputDevice->setCurrentIndex(findAudioComboIndex(m_comboOutputDevice, sm.outputDevice()));
 
     // Codecs
     m_codecsListWidget->clear();
@@ -942,10 +1207,17 @@ void SettingsDialog::saveSettings() {
     sm.setTheme(ThemeManager::themeToString(selectedTheme));
 
     // Audio & Voice
+    const QString selectedInDev = m_comboInputDevice->currentData(Qt::UserRole).toString().isEmpty()
+        ? m_comboInputDevice->currentText()
+        : m_comboInputDevice->currentData(Qt::UserRole).toString();
+    const QString selectedOutDev = m_comboOutputDevice->currentData(Qt::UserRole).toString().isEmpty()
+        ? m_comboOutputDevice->currentText()
+        : m_comboOutputDevice->currentData(Qt::UserRole).toString();
+
     sm.setInputVolume(m_sliderInputVolume->value());
     sm.setOutputVolume(m_sliderOutputVolume->value());
-    sm.setInputDevice(m_comboInputDevice->currentText());
-    sm.setOutputDevice(m_comboOutputDevice->currentText());
+    sm.setInputDevice(selectedInDev);
+    sm.setOutputDevice(selectedOutDev);
     sm.setEchoCancellation(m_chkEchoCancellation->isChecked());
     sm.setAutoGainControl(m_chkAutoGainControl->isChecked());
     sm.setVoiceActivityDetection(m_chkVoiceActivityDetection->isChecked());
@@ -955,7 +1227,7 @@ void SettingsDialog::saveSettings() {
         m_chkAutoGainControl->isChecked(),
         m_chkVoiceActivityDetection->isChecked()
     );
-    SipManager::instance().setAudioDevices(m_comboInputDevice->currentText(), m_comboOutputDevice->currentText());
+    SipManager::instance().setAudioDevices(selectedInDev, selectedOutDev);
     SipManager::instance().setAudioVolume(m_sliderInputVolume->value(), m_sliderOutputVolume->value());
 
     // Codecs
@@ -965,6 +1237,7 @@ void SettingsDialog::saveSettings() {
         codecList.append({item->text(), item->checkState() == Qt::Checked});
     }
     sm.setCodecs(codecList);
+    SipManager::instance().applyCodecs();
 
     // Recording
     sm.setRecordingPath(m_recordingPathEdit->text());

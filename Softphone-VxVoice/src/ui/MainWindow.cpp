@@ -130,7 +130,9 @@ void MainWindow::setupUi() {
         targetW = qMin(targetW, avail.width() - 40);
         targetH = qMin(targetH, avail.height() - 40);
     }
-    setMinimumSize(345, qMin(540, targetH));
+    m_idleMinHeight = qMin(540, targetH);
+    m_idleWindowHeight = targetH;
+    setMinimumSize(345, m_idleMinHeight);
     resize(targetW, targetH);
 
     auto centralWidget = new QWidget(this);
@@ -322,7 +324,7 @@ void MainWindow::setupConnections() {
     auto &sip = SipManager::instance();
 
     // CallWidget <-> SipManager
-    connect(m_callWidget, &CallWidget::callRequested, &sip, &SipManager::makeCall);
+    connect(m_callWidget, &CallWidget::callRequested, this, &MainWindow::initiateCallFromUi);
     connect(m_callWidget, &CallWidget::hangupRequested, &sip, &SipManager::hangupCall);
     connect(m_callWidget, &CallWidget::holdRequested, &sip, &SipManager::holdCall);
     connect(m_callWidget, &CallWidget::muteRequested, &sip, &SipManager::muteCall);
@@ -330,6 +332,7 @@ void MainWindow::setupConnections() {
     connect(m_callWidget, &CallWidget::recordToggleRequested, &sip, &SipManager::toggleRecording);
     connect(m_callWidget, &CallWidget::conferenceRequested, &sip, &SipManager::startConference);
     connect(m_callWidget, &CallWidget::dtmfRequested, &sip, &SipManager::sendDtmf);
+    connect(m_callWidget, &CallWidget::inCallUiStateChanged, this, &MainWindow::adjustWindowForInCallPanel);
 
     // SipManager -> CallWidget
     connect(&sip, &SipManager::callStateChanged, m_callWidget, &CallWidget::onCallStateChanged);
@@ -340,15 +343,11 @@ void MainWindow::setupConnections() {
 
     // Contacts / History / Recordings -> Call
     connect(m_contactsWidget, &ContactsWidget::callRequested, this, [this](const QString &target) {
-        m_tabWidget->setCurrentWidget(m_callWidget);
-        m_callWidget->setDialNumber(target);
-        SipManager::instance().makeCall(target);
+        initiateCallFromUi(target);
     });
 
     connect(m_historyWidget, &HistoryWidget::callNumberRequested, this, [this](const QString &number) {
-        m_tabWidget->setCurrentWidget(m_callWidget);
-        m_callWidget->setDialNumber(number);
-        SipManager::instance().makeCall(number);
+        initiateCallFromUi(number);
     });
 
     connect(m_historyWidget, &HistoryWidget::saveContactRequested, this, &MainWindow::onSaveContactFromHistory);
@@ -378,9 +377,7 @@ void MainWindow::setupConnections() {
     });
 
     connect(m_recordingsWidget, &RecordingsWidget::callRequested, this, [this](const QString &number) {
-        m_tabWidget->setCurrentWidget(m_callWidget);
-        m_callWidget->setDialNumber(number);
-        SipManager::instance().makeCall(number);
+        initiateCallFromUi(number);
     });
 
     // Incoming Call & Call State
@@ -524,9 +521,104 @@ void MainWindow::onIncomingCall(const QString &callId, const QString &number, co
     m_activeCallDialog->setupCall(callId, number, effectiveName);
 }
 
+void MainWindow::adjustWindowForInCallPanel(bool inCall) {
+    if (inCall) {
+        if (!m_windowExpandedForCall && !isMaximized() && !isFullScreen()) {
+            m_idleWindowHeight = height();
+        }
+        if (centralWidget() && centralWidget()->layout()) {
+            centralWidget()->layout()->invalidate();
+            centralWidget()->layout()->activate();
+        }
+
+        const int extraH = m_callWidget ? m_callWidget->inCallControlsExtraHeight() : 108;
+        const int statusH = statusBar() ? statusBar()->sizeHint().height() : 24;
+        const int minLayoutH = centralWidget()
+            ? (centralWidget()->minimumSizeHint().height() + statusH + 8)
+            : (m_idleMinHeight + extraH);
+
+        int targetMinH = qMax(m_idleMinHeight + extraH, minLayoutH);
+        int targetH = qMax(m_idleWindowHeight + extraH, targetMinH);
+
+        QScreen *scr = screen() ? screen() : QApplication::primaryScreen();
+        if (scr) {
+            const QRect avail = scr->availableGeometry();
+            const int maxAvailH = qMax(540, avail.height() - 16);
+            targetMinH = qMin(targetMinH, maxAvailH);
+            targetH = qMin(targetH, maxAvailH);
+        }
+
+        setMinimumHeight(targetMinH);
+        if (!isMaximized() && !isFullScreen()) {
+            resize(width(), qMax(height(), targetH));
+            if (scr) {
+                const QRect avail = scr->availableGeometry();
+                if (y() + height() > avail.bottom()) {
+                    move(x(), qMax(avail.top(), avail.bottom() - height()));
+                }
+            }
+        }
+        m_windowExpandedForCall = true;
+    } else if (m_windowExpandedForCall) {
+        m_windowExpandedForCall = false;
+        setMinimumHeight(m_idleMinHeight);
+        if (!isMaximized() && !isFullScreen()) {
+            resize(width(), m_idleWindowHeight);
+        }
+    }
+}
+
+void MainWindow::initiateCallFromUi(const QString &destination) {
+    const QString dest = destination.trimmed();
+    if (dest.isEmpty()) return;
+
+    if (SipManager::isSelfExtension(dest)) {
+        QMessageBox::warning(this, "Ligação Não Permitida",
+            QString("Não é possível realizar uma ligação para o ramal '%1', pois ele está atualmente logado na sua conta SIP.").arg(dest));
+        return;
+    }
+
+    auto &sip = SipManager::instance();
+    if (sip.hasActiveCall()) {
+        const auto current = sip.activeCall();
+        const QString currentLabel = !current.remoteName.isEmpty() && current.remoteName != current.remoteNumber
+            ? QString("%1 (%2)").arg(current.remoteName, current.remoteNumber)
+            : current.remoteNumber;
+        const QString newContact = ContactsManager::instance().findContactNameByNumber(dest);
+        const QString newLabel = !newContact.isEmpty() && newContact != dest
+            ? QString("%1 (%2)").arg(newContact, dest)
+            : dest;
+
+        QMessageBox msgBox(this);
+        msgBox.setWindowTitle("Chamada em Andamento — VxVOICE");
+        msgBox.setIcon(QMessageBox::Question);
+        msgBox.setText("<b>Já existe uma chamada em andamento.</b>");
+        msgBox.setInformativeText(
+            QString("Chamada atual: <b>%1</b><br>"
+                    "Nova chamada: <b>%2</b><br><br>"
+                    "Deseja encerrar a chamada atual e iniciar a nova ligação?")
+                .arg(currentLabel, newLabel)
+        );
+        auto *btnReplace = msgBox.addButton("Encerrar e Ligar", QMessageBox::AcceptRole);
+        msgBox.addButton("Cancelar", QMessageBox::RejectRole);
+        msgBox.setDefaultButton(btnReplace);
+        msgBox.exec();
+
+        if (msgBox.clickedButton() != btnReplace) {
+            return;
+        }
+    }
+
+    m_tabWidget->setCurrentWidget(m_callWidget);
+    m_callWidget->setDialNumber(dest);
+    SoundManager::instance().stopRinging();
+    m_notificationPopup->dismiss();
+    sip.makeCall(dest);
+}
+
 void MainWindow::onCallStateChanged(const QString &callId, SipManager::CallState state, const QString &stateText) {
     if (state == SipManager::CallState::Calling) {
-        auto active = SipManager::instance().activeCall();
+        auto active = SipManager::instance().callData(callId);
         QString contactName = ContactsManager::instance().findContactNameByNumber(active.remoteNumber);
         QString effectiveName = !contactName.isEmpty() ? contactName : active.remoteName;
 
@@ -555,7 +647,7 @@ void MainWindow::onCallStateChanged(const QString &callId, SipManager::CallState
         m_notificationPopup->dismiss();
 
         if (!m_activeCallDialog->isVisible()) {
-            auto active = SipManager::instance().activeCall();
+            auto active = SipManager::instance().callData(callId);
             QString contactName = ContactsManager::instance().findContactNameByNumber(active.remoteNumber);
             QString effectiveName = !contactName.isEmpty() ? contactName : active.remoteName;
             m_activeCallDialog->setupCall(callId, active.remoteNumber, effectiveName);
@@ -571,19 +663,29 @@ void MainWindow::onCallStateChanged(const QString &callId, SipManager::CallState
     } else if (state == SipManager::CallState::Disconnected) {
         SoundManager::instance().stopRinging();
         m_notificationPopup->dismiss();
-        if (m_activeCallDialog->isVisible()) {
+
+        if (callId.isEmpty()) {
+            if (!stateText.isEmpty()) {
+                statusBar()->showMessage(stateText, 4000);
+            }
+            return;
+        }
+
+        if (m_activeCallDialog->isVisible() && !SipManager::instance().hasActiveCall()) {
             m_activeCallDialog->close();
         }
 
         // Atualiza a linha do histórico com duração real e caminho do áudio gravado
-        auto active = SipManager::instance().activeCall();
+        auto active = SipManager::instance().callData(callId);
         int secs = active.durationSeconds;
         QString durationStr = QString("%1:%2")
             .arg(secs / 60, 2, 10, QChar('0'))
             .arg(secs % 60, 2, 10, QChar('0'));
         m_historyWidget->updateLatestRecord(durationStr, active.recordingPath);
         m_recordingsWidget->refreshList();
-        m_recordedHistoryCallId.clear();
+        if (m_recordedHistoryCallId == callId) {
+            m_recordedHistoryCallId.clear();
+        }
     }
 }
 

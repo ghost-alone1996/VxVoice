@@ -181,6 +181,7 @@ void CallWidget::setupUi() {
     inCallLayout->addWidget(m_btnRecord, 1, 0);
     inCallLayout->addWidget(m_btnConference, 1, 1, 1, 2);
 
+    m_inCallControlsFrame->setVisible(false);
     mainLayout->addWidget(m_inCallControlsFrame);
 
     // =================================================================
@@ -207,7 +208,7 @@ void CallWidget::setupUi() {
         btn->setProperty("digit", k.main);
         btn->setCursor(Qt::PointingHandCursor);
         btn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-        btn->setMinimumHeight(34);
+        btn->setMinimumHeight(46);
 
         if (k.sub.isEmpty()) {
             btn->setText(k.main);
@@ -247,8 +248,6 @@ void CallWidget::setupUi() {
     actionLayout->addWidget(m_btnCall, 1);
     actionLayout->addWidget(m_btnHangup, 1);
     mainLayout->addLayout(actionLayout);
-
-    connect(m_numberDisplay, &QLineEdit::returnPressed, this, &CallWidget::onCallButtonClicked);
 }
 
 void CallWidget::showEvent(QShowEvent *event) {
@@ -259,13 +258,11 @@ void CallWidget::showEvent(QShowEvent *event) {
 void CallWidget::updateThemeVisuals() {
     ThemeManager::Theme theme = ThemeManager::instance().currentTheme();
 
-    if (theme == ThemeManager::Theme::Light ||
-        theme == ThemeManager::Theme::Win2000 ||
-        theme == ThemeManager::Theme::WinXP ||
-        theme == ThemeManager::Theme::Win7) {
+    if (ThemeManager::isLightTheme(theme)) {
         QString borderCol = (theme == ThemeManager::Theme::Win2000) ? "#808080"
                           : (theme == ThemeManager::Theme::WinXP)   ? "#7F9DB9"
                           : (theme == ThemeManager::Theme::Win7)    ? "#89A4C7"
+                          : (theme == ThemeManager::Theme::CinnamonLight) ? "#D5DBDB"
                                                                     : "#CBD5E0";
         QString radius = (theme == ThemeManager::Theme::Win2000) ? "0px" : "6px";
         m_topInfoFrame->setStyleSheet(
@@ -275,6 +272,18 @@ void CallWidget::updateThemeVisuals() {
         m_inCallControlsFrame->setStyleSheet(
             QString("QFrame { background-color: #F8F9FA; border: 1px solid %1; border-radius: %2; padding: 4px; }")
                 .arg(borderCol, radius)
+        );
+    } else if (theme == ThemeManager::Theme::CinnamonDark) {
+        m_topInfoFrame->setStyleSheet(
+            "QFrame#callInfoFrame { "
+            "  background-color: #2F2F2F; "
+            "  border: 1px solid #454545; "
+            "  border-radius: 6px; "
+            "  padding: 6px 10px; "
+            "}"
+        );
+        m_inCallControlsFrame->setStyleSheet(
+            "QFrame { background-color: #353535; border: 1px solid #454545; border-radius: 6px; padding: 4px; }"
         );
     } else if (theme == ThemeManager::Theme::Dark) {
         m_topInfoFrame->setStyleSheet(
@@ -449,11 +458,23 @@ void CallWidget::refreshStatusLine() {
     }
 }
 
+int CallWidget::inCallControlsExtraHeight() const {
+    if (!m_inCallControlsFrame) return 108;
+    int panelH = m_inCallControlsFrame->sizeHint().height();
+    if (panelH <= 0) {
+        panelH = 96;
+    }
+    int spacing = layout() ? layout()->spacing() : 8;
+    return panelH + spacing;
+}
+
 void CallWidget::updateInCallUiState(bool inCall) {
+    const bool stateChanged = (m_isCallActive != inCall);
     m_isCallActive = inCall;
     m_inCallControlsFrame->setVisible(inCall);
     m_btnHangup->setEnabled(inCall);
-    m_btnCall->setEnabled(!inCall);
+    m_btnCall->setEnabled(true);
+    m_btnCall->setText(inCall ? "📞 Nova Chamada" : "📞 Iniciar Chamada");
 
     if (!inCall) {
         m_currentDurationSeconds = 0;
@@ -474,6 +495,17 @@ void CallWidget::updateInCallUiState(bool inCall) {
         m_btnRecord->setChecked(false);
         m_btnRecord->setText("⏺ Gravar");
     }
+
+    if (layout()) {
+        layout()->invalidate();
+        layout()->activate();
+    }
+    updateGeometry();
+
+    if (stateChanged) {
+        emit inCallUiStateChanged(inCall);
+    }
+
     refreshStatusLine();
 }
 
@@ -537,10 +569,12 @@ void CallWidget::onCallButtonClicked() {
         return;
     }
 
-    m_remoteNumber = num;
-    m_remoteName = ContactsManager::instance().findContactNameByNumber(num);
-    m_callState = SipManager::CallState::Calling;
-    refreshStatusLine();
+    if (!m_isCallActive) {
+        m_remoteNumber = num;
+        m_remoteName = ContactsManager::instance().findContactNameByNumber(num);
+        m_callState = SipManager::CallState::Calling;
+        refreshStatusLine();
+    }
 
     emit callRequested(num);
 }
@@ -625,12 +659,17 @@ void CallWidget::onIncomingCall(const QString &callId, const QString &number, co
 }
 
 void CallWidget::onCallStateChanged(const QString &callId, SipManager::CallState state, const QString &stateText) {
+    if (state == SipManager::CallState::Disconnected &&
+        !callId.isEmpty() && !m_activeCallId.isEmpty() && callId != m_activeCallId) {
+        return;
+    }
+
     m_activeCallId = callId;
     m_callState = state;
     m_currentStatusText = stateText;
 
     if (state != SipManager::CallState::Disconnected) {
-        auto active = SipManager::instance().activeCall();
+        auto active = SipManager::instance().callData(callId);
         if (!active.remoteNumber.isEmpty()) {
             m_remoteNumber = active.remoteNumber;
         }
@@ -642,6 +681,7 @@ void CallWidget::onCallStateChanged(const QString &callId, SipManager::CallState
     case SipManager::CallState::Calling:
     case SipManager::CallState::Connecting:
     case SipManager::CallState::Incoming:
+    case SipManager::CallState::OnHold:
         updateInCallUiState(true);
         break;
     case SipManager::CallState::Confirmed:
